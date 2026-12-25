@@ -22,5 +22,8 @@ jobs:
           java-version: "17"
           cache: gradle
 
+      - name: Run tests and lint
+        run: ./gradlew testDebugUnitTest lintDebug
+
       - name: Build debug APK
         run: ./gradlew assembleDebug

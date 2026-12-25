@@ -1,62 +1,52 @@
 package com.livetube.player.extractor
 
+import android.util.Log
+import com.livetube.player.util.Http
 import com.livetube.player.util.UserMessageException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
-import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.schabi.newpipe.extractor.Image
+import org.schabi.newpipe.extractor.InfoItem
+import org.schabi.newpipe.extractor.ListExtractor.InfoItemsPage
 import org.schabi.newpipe.extractor.NewPipe
 import org.schabi.newpipe.extractor.Page
 import org.schabi.newpipe.extractor.ServiceList
 import org.schabi.newpipe.extractor.StreamingService
 import org.schabi.newpipe.extractor.channel.tabs.ChannelTabExtractor
+import org.schabi.newpipe.extractor.channel.tabs.ChannelTabs
 import org.schabi.newpipe.extractor.downloader.Downloader
 import org.schabi.newpipe.extractor.downloader.Response
-import org.schabi.newpipe.extractor.exceptions.ExtractionException
-import org.schabi.newpipe.extractor.exceptions.ParsingException
-import org.schabi.newpipe.extractor.linkhandler.ReadyChannelTabListLinkHandler
+import org.schabi.newpipe.extractor.exceptions.AgeRestrictedContentException
+import org.schabi.newpipe.extractor.exceptions.ContentNotAvailableException
+import org.schabi.newpipe.extractor.exceptions.GeographicRestrictionException
+import org.schabi.newpipe.extractor.exceptions.PaidContentException
+import org.schabi.newpipe.extractor.exceptions.PrivateContentException
+import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
+import org.schabi.newpipe.extractor.exceptions.SignInConfirmNotBotException
+import org.schabi.newpipe.extractor.exceptions.YoutubeMusicPremiumContentException
 import org.schabi.newpipe.extractor.localization.ContentCountry
 import org.schabi.newpipe.extractor.localization.Localization
+import org.schabi.newpipe.extractor.stream.AudioStream
 import org.schabi.newpipe.extractor.stream.AudioTrackType
+import org.schabi.newpipe.extractor.stream.DeliveryMethod
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
 import org.schabi.newpipe.extractor.stream.StreamType
-import java.util.concurrent.TimeUnit
+import org.schabi.newpipe.extractor.stream.VideoStream
+import java.io.IOException
 
+/** The only place that talks to NewPipeExtractor. */
 object Yt {
 
-    private const val UA =
-        "Mozilla/5.0 (Linux; Android 13; XXXXX Build/TKQ1.221013.002) " +
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+    const val KIND_CHANNEL = "channel"
+    const val KIND_PLAYLIST = "playlist"
 
-    @Volatile
-    private var initialized = false
+    private const val TAG = "LiveTube"
 
     fun init() {
-        if (initialized) return
-        synchronized(this) {
-            if (initialized) return
-            val client = OkHttpClient.Builder()
-                .connectTimeout(20, TimeUnit.SECONDS)
-                .readTimeout(30, TimeUnit.SECONDS)
-                .writeTimeout(30, TimeUnit.SECONDS)
-                .protocols(listOf(Protocol.HTTP_1_1, Protocol.HTTP_2))
-                .addInterceptor { chain ->
-                    val original = chain.request()
-                    val withUa = original.newBuilder()
-                        .header("User-Agent", UA)
-                        .build()
-                    chain.proceed(withUa)
-                }
-                .build()
-            NewPipe.init(OkHttpDownloader(client))
-            NewPipe.setPreferredLocalization(Localization.DEFAULT)
-            NewPipe.setPreferredContentCountry(ContentCountry("US"))
-            initialized = true
-        }
+        NewPipe.init(OkHttpDownloader, Localization.DEFAULT, ContentCountry("US"))
     }
 
     data class StreamRow(
@@ -65,317 +55,202 @@ object Yt {
         val thumb: String?,
         val durationSec: Long,
         val isLive: Boolean,
+        val uploader: String?,
+        val uploadedAt: Long?,
     )
 
-    data class NewItem(
+    /** A channel or playlist with its first page of videos. */
+    data class Feed(
         val id: String,
         val kind: String,
         val url: String,
         val name: String,
         val thumbnail: String?,
-        val items: List<StreamRow>,
-        val page: Page?,
+        val rows: List<StreamRow>,
+        val nextPage: Page?,
     )
-
-    data class StreamPlay(val url: String, val live: Boolean, val title: String)
-
-    data class DownloadStream(
-        val url: String,
-        val title: String,
-        val mimeType: String,
-        val extension: String,
-    )
-
-    val service: StreamingService get() = ServiceList.YouTube
-
-    fun identify(raw: String): String {
-        val s = ServiceList.YouTube
-        return when {
-            s.playlistLHFactory.acceptUrl(raw) -> "playlist"
-            s.channelLHFactory.acceptUrl(raw) -> "channel"
-            else -> "video"
-        }
-    }
-
-    suspend fun resolveNew(raw: String): NewItem = withContext(Dispatchers.IO) {
-        try {
-            when (identify(raw)) {
-                "channel" -> resolveChannel(raw)
-                "playlist" -> resolvePlaylist(raw)
-                else -> throw UserMessageException("That link isn't a channel or playlist URL.")
-            }
-        } catch (e: UserMessageException) {
-            throw e
-        } catch (e: ExtractionException) {
-            throw UserMessageException(e.message ?: "Couldn't read that link.")
-        } catch (e: java.io.IOException) {
-            throw UserMessageException("Couldn't reach YouTube. Check your connection.")
-        } catch (e: RuntimeException) {
-            android.util.Log.e("LT", "resolveNew failed", e)
-            throw UserMessageException("Couldn't add that link. Try again in a moment.")
-        }
-    }
-
-    private fun resolveChannel(raw: String): NewItem {
-        val ce = service.getChannelExtractor(raw)
-        ce.fetchPage()
-        val id = headerSafe { ce.id } ?: raw
-        val name = headerSafe { ce.name } ?: fallbackName(raw)
-        val thumbnail = headerSafe { firstImageUrl(ce.avatars) }
-
-        var tabUrl: String
-        val tabExtractor: ChannelTabExtractor = try {
-            val videosTab = ce.tabs.firstOrNull { it.url?.endsWith("/videos") == true }
-                ?: ce.tabs.firstOrNull { it.url?.endsWith("/streams") == true }
-                ?: throw ParsingException("No video tab found for this channel.")
-            tabUrl = absoluteUrl(videosTab.url)
-            val extractor = service.getChannelTabExtractor(videosTab)
-            if (videosTab !is ReadyChannelTabListLinkHandler) {
-                extractor.fetchPage()
-            }
-            extractor
-        } catch (e: Exception) {
-            tabUrl = tabUrlFor(raw)
-            val extractor =
-                service.getChannelTabExtractor(service.getChannelTabLHFactory().fromUrl(tabUrl))
-            extractor.fetchPage()
-            extractor
-        }
-
-        val page = tabExtractor.getInitialPage()
-        val rows = page.items.filterIsInstance<StreamInfoItem>().map { it.toRow() }
-        return NewItem(id, "channel", tabUrl, name, thumbnail, rows, page.nextPage)
-    }
-
-    private fun tabUrlFor(raw: String): String {
-        val cleaned = raw.substringBefore('?').trimEnd('/')
-        if (cleaned.endsWith("/videos") || cleaned.endsWith("/streams")) {
-            return absoluteUrl(cleaned)
-        }
-        return absoluteUrl(cleaned) + "/videos"
-    }
-
-    private fun fallbackName(raw: String): String {
-        val part = raw.substringBefore('?').trimEnd('/').substringAfterLast('/')
-        return part.removePrefix("@").ifBlank { "Channel" }
-    }
-
-    private inline fun <T> headerSafe(block: () -> T): T? =
-        try {
-            block()
-        } catch (_: ParsingException) {
-            null
-        } catch (_: RuntimeException) {
-            null
-        }
-
-    private fun absoluteUrl(url: String?): String {
-        if (url.isNullOrEmpty()) return "https://www.youtube.com"
-        return if (url.startsWith("http")) url else "https://www.youtube.com$url"
-    }
-
-    private fun resolvePlaylist(raw: String): NewItem {
-        val pe = service.getPlaylistExtractor(raw)
-        pe.fetchPage()
-        val page = pe.getInitialPage()
-        val rows = page.items.filterIsInstance<StreamInfoItem>().map { it.toRow() }
-        return NewItem(
-            id = pe.id,
-            kind = "playlist",
-            url = pe.url,
-            name = pe.name,
-            thumbnail = firstImageUrl(pe.thumbnails),
-            items = rows,
-            page = page.nextPage,
-        )
-    }
-
-    suspend fun resolveFirstPage(kind: String, url: String): NewItem = withContext(Dispatchers.IO) {
-        if (kind == "channel") {
-            val tabExtractor = channelTabExtractorFor(url)
-            val page = tabExtractor.getInitialPage()
-            NewItem(
-                id = headerSafe { tabExtractor.id } ?: url,
-                kind = "channel",
-                url = url,
-                name = headerSafe { tabExtractor.name } ?: "",
-                thumbnail = null,
-                items = page.items.filterIsInstance<StreamInfoItem>().map { it.toRow() },
-                page = page.nextPage,
-            )
-        } else {
-            val pe = service.getPlaylistExtractor(url)
-            pe.fetchPage()
-            val page = pe.getInitialPage()
-            NewItem(
-                id = pe.id,
-                kind = "playlist",
-                url = url,
-                name = pe.name,
-                thumbnail = firstImageUrl(pe.thumbnails),
-                items = page.items.filterIsInstance<StreamInfoItem>().map { it.toRow() },
-                page = page.nextPage,
-            )
-        }
-    }
 
     data class NextPage(val rows: List<StreamRow>, val page: Page?)
 
-    private fun channelTabExtractorFor(tabUrl: String): ChannelTabExtractor {
-        return try {
-            val ce = service.getChannelExtractor(tabUrl)
-            ce.fetchPage()
-            val videosTab = ce.tabs.firstOrNull { it.url?.endsWith("/videos") == true }
-                ?: ce.tabs.firstOrNull { it.url?.endsWith("/streams") == true }
-                ?: throw ParsingException("No video tab found for this channel.")
-            val extractor = service.getChannelTabExtractor(videosTab)
-            if (videosTab !is ReadyChannelTabListLinkHandler) {
-                extractor.fetchPage()
-            }
-            extractor
-        } catch (e: Exception) {
-            val extractor =
-                service.getChannelTabExtractor(service.getChannelTabLHFactory().fromUrl(tabUrl))
-            extractor.fetchPage()
-            extractor
-        }
+    private val service: StreamingService get() = ServiceList.YouTube
+
+    suspend fun fetchFeed(kind: String, url: String): Feed = extracting {
+        if (kind == KIND_CHANNEL) fetchChannel(url) else fetchPlaylist(url)
     }
 
-    suspend fun fetchNext(kind: String, url: String, page: Page): NextPage =
-        withContext(Dispatchers.IO) {
-            val extractor = if (kind == "channel") {
-                channelTabExtractorFor(url)
+    suspend fun fetchNext(kind: String, id: String, url: String, page: Page): NextPage =
+        extracting {
+            // Neither extractor needs its own page fetched first; the Page carries the state.
+            val result = if (kind == KIND_CHANNEL) {
+                service.getChannelTabExtractorFromId(id, ChannelTabs.VIDEOS).getPage(page)
             } else {
-                service.getPlaylistExtractor(url)
+                service.getPlaylistExtractor(url).getPage(page)
             }
-            val next = extractor.getPage(page)
-            NextPage(
-                next.items.filterIsInstance<StreamInfoItem>().map { it.toRow() },
-                next.nextPage,
+            NextPage(result.rows(), result.nextPage)
+        }
+
+    private fun fetchChannel(url: String): Feed {
+        val channel = service.getChannelExtractor(url)
+        channel.fetchPage()
+        val tab = channelVideosTab(url, channel.tabs.associateBy { it.contentFilters.firstOrNull() })
+        val page = tab.initialPage
+        return Feed(
+            id = channel.id,
+            kind = KIND_CHANNEL,
+            url = url,
+            name = channel.name,
+            thumbnail = channel.avatars.bestUrl(minWidth = 160),
+            rows = page.rows(),
+            nextPage = page.nextPage,
+        )
+    }
+
+    private fun channelVideosTab(
+        url: String,
+        tabs: Map<String?, org.schabi.newpipe.extractor.linkhandler.ListLinkHandler>,
+    ): ChannelTabExtractor {
+        val wantsStreams = url.substringBefore('?').trimEnd('/').endsWith("/streams")
+        val order = if (wantsStreams) {
+            listOf(ChannelTabs.LIVESTREAMS, ChannelTabs.VIDEOS)
+        } else {
+            listOf(ChannelTabs.VIDEOS, ChannelTabs.LIVESTREAMS)
+        }
+        val handler = order.firstNotNullOfOrNull { tabs[it] }
+            ?: throw UserMessageException("This channel has no videos.")
+        return service.getChannelTabExtractor(handler).apply { fetchPage() }
+    }
+
+    private fun fetchPlaylist(url: String): Feed {
+        val playlist = service.getPlaylistExtractor(url)
+        playlist.fetchPage()
+        val page = playlist.initialPage
+        return Feed(
+            id = playlist.id,
+            kind = KIND_PLAYLIST,
+            url = playlist.url,
+            name = playlist.name,
+            thumbnail = playlist.thumbnails.bestUrl(minWidth = 320),
+            rows = page.rows(),
+            nextPage = page.nextPage,
+        )
+    }
+
+    /** Looks up the current stream URLs of a video. Blocks; call it off the main thread. */
+    fun resolveVideo(videoId: String): ResolvedVideo = translatingErrors {
+        val info = StreamInfo.getInfo(service, Links.watchUrl(videoId))
+        // POST_LIVE streams have just ended; YouTube still only serves them as HLS.
+        val isLive = info.streamType == StreamType.LIVE_STREAM ||
+            info.streamType == StreamType.AUDIO_LIVE_STREAM ||
+            info.streamType == StreamType.POST_LIVE_STREAM ||
+            info.streamType == StreamType.POST_LIVE_AUDIO_STREAM
+        val hlsUrl = info.hlsUrl?.takeIf { it.isNotBlank() }
+        if (isLive && hlsUrl == null) throw UserMessageException("This live stream isn't available.")
+
+        ResolvedVideo(
+            id = videoId,
+            title = info.name,
+            uploader = info.uploaderName?.takeIf { it.isNotBlank() },
+            thumbnail = info.thumbnails.bestUrl(minWidth = 640),
+            isLive = isLive,
+            hlsUrl = hlsUrl,
+            audio = info.audioStreams.filter { it.isDirect() }.originalLanguage().map { it.toTrack() },
+            video = info.videoOnlyStreams.filter { it.isDirect() }.map { it.toTrack() },
+            muxed = info.videoStreams.filter { it.isDirect() }.map { it.toTrack() },
+        )
+    }
+
+    private fun org.schabi.newpipe.extractor.stream.Stream.isDirect() =
+        isUrl && deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP
+
+    private fun List<AudioStream>.originalLanguage(): List<AudioStream> =
+        filter { it.audioTrackType == null || it.audioTrackType == AudioTrackType.ORIGINAL }
+            .ifEmpty { filter { it.audioTrackType != AudioTrackType.DUBBED } }
+
+    private fun AudioStream.toTrack() = Track(
+        key = "a:$itag:${audioTrackId.orEmpty()}",
+        url = content,
+        mp4 = format?.suffix == "m4a",
+        codec = codec.orEmpty(),
+        bitrate = maxOf(averageBitrate, bitrate / 1000),
+    )
+
+    private fun VideoStream.toTrack() = Track(
+        key = "v:$itag",
+        url = content,
+        mp4 = format?.suffix == "mp4",
+        codec = codec.orEmpty(),
+        height = height.takeIf { it > 0 } ?: getResolution().takeWhile(Char::isDigit).toIntOrNull() ?: 0,
+        bitrate = bitrate,
+    )
+
+    private fun InfoItemsPage<out InfoItem>.rows(): List<StreamRow> =
+        items.filterIsInstance<StreamInfoItem>().map {
+            StreamRow(
+                title = it.name,
+                videoUrl = it.url,
+                thumb = it.thumbnails.bestUrl(minWidth = 320),
+                durationSec = it.duration,
+                isLive = it.streamType == StreamType.LIVE_STREAM,
+                uploader = it.uploaderName?.takeIf(String::isNotBlank),
+                uploadedAt = it.uploadDate?.instant?.toEpochMilli(),
             )
         }
 
-    private fun isLiveType(streamType: StreamType): Boolean =
-        streamType == StreamType.LIVE_STREAM ||
-            streamType == StreamType.AUDIO_LIVE_STREAM ||
-            streamType == StreamType.POST_LIVE_STREAM ||
-            streamType == StreamType.POST_LIVE_AUDIO_STREAM
+    /** The smallest image that is at least [minWidth] wide, else the largest available. */
+    private fun List<Image>.bestUrl(minWidth: Int): String? =
+        (filter { it.width >= minWidth }.minByOrNull { it.width } ?: maxByOrNull { it.width })?.url
 
-    suspend fun resolveStream(videoUrl: String, audioOnly: Boolean): StreamPlay =
-        withContext(Dispatchers.IO) {
-            try {
-                val info = StreamInfo.getInfo(service.getStreamExtractor(videoUrl))
-                val live = isLiveType(info.streamType)
-                if (live) {
-                    val liveUrl = info.hlsUrl.takeIf { !it.isNullOrBlank() }
-                        ?: info.videoOnlyStreams.firstOrNull()?.url
-                        ?: throw UserMessageException("No streamable live URL found.")
-                    return@withContext StreamPlay(liveUrl, true, info.name)
-                }
-                if (audioOnly) {
-                    val original = info.audioStreams.filter {
-                        it.audioTrackType == null || it.audioTrackType == AudioTrackType.ORIGINAL
-                    }
-                    val candidates = if (original.isEmpty()) {
-                        info.audioStreams.filter { it.audioTrackType != AudioTrackType.DUBBED }
-                    } else {
-                        original
-                    }
-                    val bestAudio = candidates.maxByOrNull {
-                        maxOf(it.averageBitrate, it.bitrate).takeIf { b -> b > 0 } ?: 0
-                    }
-                    val audioUrl = bestAudio?.getUrl()
-                    if (audioUrl.isNullOrEmpty()) {
-                        throw UserMessageException("No audio stream found.")
-                    }
-                    return@withContext StreamPlay(audioUrl, false, info.name)
-                }
-                val combined = info.videoStreams.filter { !it.isVideoOnly }
-                val best = combined.maxByOrNull { parseResolution(it.resolution) }
-                val videoUrlResolved = best?.url
-                    ?: info.dashMpdUrl.takeIf { !it.isNullOrBlank() }
-                    ?: info.videoStreams.firstOrNull()?.url
-                    ?: throw UserMessageException("No video stream found.")
-                return@withContext StreamPlay(videoUrlResolved, false, info.name)
-            } catch (e: UserMessageException) {
-                throw e
-            } catch (e: ExtractionException) {
-                throw UserMessageException(e.message ?: "Couldn't prepare playback.")
-            } catch (e: java.io.IOException) {
-                throw UserMessageException("Couldn't reach YouTube. Check your connection.")
-            } catch (e: RuntimeException) {
-                android.util.Log.e("LT", "resolveStream failed", e)
-                throw UserMessageException("Couldn't prepare playback. YouTube may have changed.")
-            }
+    private suspend fun <T> extracting(block: () -> T): T =
+        withContext(Dispatchers.IO) { translatingErrors(block) }
+
+    private fun <T> translatingErrors(block: () -> T): T =
+        try {
+            block()
+        } catch (e: UserMessageException) {
+            throw e
+        } catch (e: IOException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Extraction failed", e)
+            throw UserMessageException(messageFor(e), e)
         }
 
-    suspend fun resolveDownload(videoUrl: String): DownloadStream =
-        withContext(Dispatchers.IO) {
-            try {
-                val info = StreamInfo.getInfo(service.getStreamExtractor(videoUrl))
-                if (isLiveType(info.streamType)) {
-                    throw UserMessageException("Live streams can't be downloaded yet.")
+    private fun messageFor(e: Exception): String = when (e) {
+        is SignInConfirmNotBotException, is ReCaptchaException ->
+            "YouTube is limiting this network. Wait a while or switch networks."
+        is AgeRestrictedContentException -> "This video is age-restricted."
+        is GeographicRestrictionException -> "This video isn't available in your country."
+        is PrivateContentException -> "This video is private."
+        is PaidContentException, is YoutubeMusicPremiumContentException ->
+            "This video is only for paying members."
+        is ContentNotAvailableException -> "This isn't available on YouTube."
+        else -> "Couldn't read this from YouTube. LiveTube may need an update."
+    }
+
+    private object OkHttpDownloader : Downloader() {
+        override fun execute(
+            request: org.schabi.newpipe.extractor.downloader.Request,
+        ): Response {
+            val builder = Request.Builder()
+                .url(request.url())
+                .method(request.httpMethod(), request.dataToSend()?.toRequestBody())
+                .header("User-Agent", Http.USER_AGENT)
+            // The extractor imitates several YouTube clients, so its own headers (User-Agent
+            // included) have to win over the default above.
+            request.headers().forEach { (name, values) ->
+                builder.removeHeader(name)
+                values.forEach { builder.addHeader(name, it) }
+            }
+            return Http.client.newCall(builder.build()).execute().use { response ->
+                if (response.code == 429) {
+                    throw ReCaptchaException("Too many requests", request.url())
                 }
-
-                val best = info.videoStreams
-                    .asSequence()
-                    .filter { !it.isVideoOnly && !it.url.isNullOrBlank() }
-                    .maxByOrNull { parseResolution(it.resolution) }
-                    ?: throw UserMessageException(
-                        "No single-file video stream is available for this video.",
-                    )
-
-                val resolvedUrl = best.url
-                    ?: throw UserMessageException("The selected video stream has no download URL.")
-                val format = best.format
-                DownloadStream(
-                    url = resolvedUrl,
-                    title = info.name,
-                    mimeType = format?.mimeType ?: "video/mp4",
-                    extension = format?.suffix ?: "mp4",
-                )
-            } catch (e: UserMessageException) {
-                throw e
-            } catch (e: ExtractionException) {
-                throw UserMessageException(e.message ?: "Couldn't prepare the download.")
-            } catch (e: java.io.IOException) {
-                throw UserMessageException("Couldn't reach YouTube. Check your connection.")
-            } catch (e: RuntimeException) {
-                android.util.Log.e("LT", "resolveDownload failed", e)
-                throw UserMessageException("Couldn't prepare the download. YouTube may have changed.")
-            }
-        }
-
-    private fun parseResolution(resolution: String): Int =
-        resolution.takeWhile { it.isDigit() }.toIntOrNull() ?: 0
-
-    private fun firstImageUrl(images: List<Image>): String? = images.firstOrNull()?.url
-
-    private fun StreamInfoItem.toRow() = StreamRow(
-        title = name,
-        videoUrl = url,
-        thumb = firstImageUrl(thumbnails),
-        durationSec = duration,
-        isLive = streamType == StreamType.LIVE_STREAM,
-    )
-
-    private class OkHttpDownloader(private val client: OkHttpClient) : Downloader() {
-        override fun execute(req: org.schabi.newpipe.extractor.downloader.Request): Response {
-            val builder = Request.Builder().url(req.url())
-            req.headers().forEach { (name, values) ->
-                values.forEach { builder.header(name, it) }
-            }
-            val body = req.dataToSend()
-            val okBody = body?.toRequestBody(null)
-            builder.method(req.httpMethod(), okBody)
-            val resp = client.newCall(builder.build()).execute()
-            resp.use { r ->
-                return Response(
-                    r.code,
-                    r.message,
-                    r.headers.toMultimap(),
-                    r.body?.string() ?: "",
-                    r.request.url.toString(),
+                Response(
+                    response.code,
+                    response.message,
+                    response.headers.toMultimap(),
+                    response.body?.string().orEmpty(),
+                    response.request.url.toString(),
                 )
             }
         }
