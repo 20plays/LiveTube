@@ -8,15 +8,16 @@ Paste a link  →  Play  →  Close your phone →  keeps playing
 
 ## Features
 
-- **Library** — save channels and playlists with a `+`; browse them by title + thumbnail
-- **Pagination** — infinite scroll through a channel/playlist feed, or **Load all** to cache every page
-- **Audio-only mode** — plays just the audio stream (no video) to save bandwidth and battery. Default on.
-- **Background playback** — a Media3 foreground service keeps playing with the screen off, with a media notification (play / pause / stop) and lock-screen media controls
-- **Video downloads** — save the currently playing or pasted YouTube video to the device's Downloads folder using Android's system download manager
-- **Auto-play next** — optional toggle to keep playing through a channel/playlist queue
-- **Never AI-dubbed** — when a video has multi-language AI dubbing, only the original language audio track is played
-- **Live streams** — plays YouTube live streams, with periodic refresh so the URL doesn't expire
-- **Direct media URLs** — the Player tab also accepts raw podcast/audio URLs
+- **Library** — save channels and playlists, pull down to refresh them, and scroll back as far as you like. Refreshing a channel keeps the older pages you already loaded.
+- **Open anything** — paste a link, or use **Share → LiveTube** in the YouTube app. Channels and playlists are saved; videos, live streams and direct audio links play straight away.
+- **Audio-only mode** — skips the video entirely to save data and battery. On by default.
+- **Video up to 1080p** — with full screen, and a quality limit in Settings. The picture stops loading whenever you can't see it.
+- **Background playback** — keeps going with the screen off, with lock-screen and headset controls. Pauses for calls and when headphones are unplugged.
+- **Picks up where you left off** — remembers your place in every video and shows how much you've heard.
+- **Made for podcasts** — back 10 / forward 30 seconds, playback speed, sleep timer, and optional auto-play through a channel or playlist.
+- **Downloads** — save the audio (M4A) or the video (MP4) to your Downloads folder.
+- **Never AI-dubbed** — when a video has multi-language AI dubbing, only the original language audio track is played.
+- **Material 3** — follows your wallpaper colours (Android 12+) and dark mode.
 
 ## Requirements
 
@@ -27,13 +28,14 @@ Paste a link  →  Play  →  Close your phone →  keeps playing
 
 Download the latest `app-release.apk` from the [Releases page](https://github.com/20plays/LiveTube/releases), allow "Install unknown apps" for your browser/download manager, and open the APK.
 
-On first launch, grant the notification permission so the playback notification shows up. Android 8 and 9 also ask for legacy storage permission the first time you save a video to Downloads.
+On first launch, grant the notification permission so playback controls and download progress show up. Android 8 and 9 also ask for storage permission the first time you download something.
 
 ## Build from source
 
 ```bash
 # JDK 17
 export JAVA_HOME=/usr/lib/jvm/java-17-openjdk   # path depends on your system
+./gradlew testDebugUnitTest   # unit tests
 ./gradlew assembleRelease
 ```
 
@@ -82,21 +84,25 @@ For `versionName = "1.1"`, the workflow creates tag `v1.1` and uploads `LiveTube
 
 ## Usage
 
-- **Library tab** — tap `+`, paste a channel or playlist URL, it's validated and saved. Tap an item to open its feed; tap a video to play it.
-- **Player tab** — paste any YouTube link (or a direct media URL) and press **Play**. Toggle **Audio only** to strip video, and **Auto-play next** to keep a list playing.
-- **Download** — while a YouTube video is playing, or after pasting its URL, press **Download**. LiveTube resolves the best single-file stream containing both video and audio and hands it to Android's download manager. The file appears in Downloads and Android shows system download progress.
+- **Add link** — paste a link and the button tells you what will happen: *Save to library* for channels and playlists, *Play* for videos. A video copied from inside a playlist offers both.
+- **Library** — tap a channel or playlist to see its videos, tap a video to play it. The ⋮ menu next to a video downloads it.
+- **Player** — tap the bar at the bottom to open it. Audio only, auto-play, speed and the sleep timer are the chips under the controls.
+- **Settings** — the gear in the library: audio only, auto-play next, and the highest video quality to play and download.
 
-### Download quality
+### Good to know
 
-YouTube often serves higher resolutions as separate video-only and audio-only streams. LiveTube intentionally does not merge those tracks yet; downloads use the highest-quality stream that already contains both video and audio. This keeps downloads reliable and avoids bundling a media transcoder.
+- Downloads are ordinary MP4 (H.264) and M4A files. YouTube serves picture and sound separately; LiveTube fetches both and joins them on the phone without re-encoding.
+- Live streams can't be downloaded.
+- "YouTube is limiting this network" means YouTube wants a sign-in from your current IP address. It usually passes; switching between Wi-Fi and mobile data helps.
 
-Live streams cannot be downloaded yet.
+## When YouTube breaks something
+
+YouTube changes its internals regularly. The fix is almost always a newer [NewPipeExtractor](https://github.com/TeamNewPipe/NewPipeExtractor/releases): raise `newpipeextractor` in `gradle/libs.versions.toml` and make a new release.
 
 ## Privacy
 
 - No accounts, no telemetry, no ads. Everything is stored on-device (Room database).
 - Requires network access to YouTube to fetch feeds and streams.
-- Downloads are handled by Android's built-in download manager.
 
 ## Disclaimer
 

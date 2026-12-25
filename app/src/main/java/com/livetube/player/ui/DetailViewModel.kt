@@ -1,110 +1,80 @@
 package com.livetube.player.ui
 
-import android.app.Application
-import androidx.lifecycle.AndroidViewModel
-import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import androidx.lifecycle.viewmodel.initializer
-import androidx.lifecycle.viewmodel.viewModelFactory
 import com.livetube.player.data.CachedStreamEntity
 import com.livetube.player.data.LibraryItemEntity
 import com.livetube.player.data.Repo
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
-import kotlinx.coroutines.flow.asSharedFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
-class DetailViewModel(application: Application, private val itemId: String) :
-    AndroidViewModel(application) {
+data class DetailState(
+    val item: LibraryItemEntity? = null,
+    val streams: List<CachedStreamEntity> = emptyList(),
+    /** Watched fraction by video. */
+    val progress: Map<String, Float> = emptyMap(),
+    val work: Work? = null,
+    val loadMoreFailed: Boolean = false,
+) {
+    enum class Work { REFRESHING, LOADING_MORE, LOADING_ALL }
 
-    data class Ui(
-        val item: LibraryItemEntity?,
-        val streams: List<CachedStreamEntity>,
-        val loadingMore: Boolean,
-        val loadingAll: Boolean,
-        val allProgress: Int,
-    )
+    val hasMore: Boolean get() = item?.pageBlob != null
+}
 
-    private val _loadingMore = MutableStateFlow(false)
-    private val _loadingAll = MutableStateFlow(false)
-    private val _allProgress = MutableStateFlow(0)
+class DetailViewModel(private val itemId: String) : ViewModel() {
 
-    private val _message = MutableSharedFlow<String>(extraBufferCapacity = 1)
-    val message = _message.asSharedFlow()
+    private val work = MutableStateFlow<DetailState.Work?>(null)
+    private val loadMoreFailed = MutableStateFlow(false)
 
-    val ui = combine(
-        Repo.dao().observeItem(itemId),
-        Repo.dao().observeStreams(itemId),
-        _loadingMore,
-        _loadingAll,
-        _allProgress,
-    ) { item, streams, loadingMore, loadingAll, progress ->
-        Ui(item, streams, loadingMore, loadingAll, progress)
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), Ui(null, emptyList(), false, false, 0))
+    private val _messages = Channel<String>(Channel.BUFFERED)
+    val messages = _messages.receiveAsFlow()
 
-    fun onScrollNearEnd() {
-        if (!_loadingMore.value && !_loadingAll.value) {
-            loadMore()
-        }
-    }
+    val state = combine(
+        Repo.observeItem(itemId),
+        Repo.observeStreams(itemId),
+        Repo.observeProgress(),
+        work,
+        loadMoreFailed,
+        ::DetailState,
+    ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), DetailState())
+
+    fun refresh() = run(DetailState.Work.REFRESHING) { Repo.refresh(itemId) }
 
     fun loadMore() {
-        if (_loadingMore.value || _loadingAll.value) return
-        viewModelScope.launch {
-            _loadingMore.value = true
-            try {
-                Repo.loadMore(itemId)
-            } catch (e: Exception) {
-                _message.tryEmit(e.message ?: "Couldn't load more.")
-            } finally {
-                _loadingMore.value = false
-            }
-        }
-    }
-
-    fun refresh() {
-        viewModelScope.launch {
-            _loadingMore.value = true
-            try {
-                Repo.refresh(itemId)
-                _message.tryEmit("Refreshed")
-            } catch (e: Exception) {
-                _message.tryEmit(e.message ?: "Couldn't refresh.")
-            } finally {
-                _loadingMore.value = false
-            }
+        loadMoreFailed.value = false
+        run(DetailState.Work.LOADING_MORE, onError = { loadMoreFailed.value = true }) {
+            Repo.loadMore(itemId)
         }
     }
 
     fun loadAll() {
-        if (_loadingAll.value) return
+        loadMoreFailed.value = false
+        run(DetailState.Work.LOADING_ALL) { Repo.loadAll(itemId) }
+    }
+
+    private fun run(
+        kind: DetailState.Work,
+        onError: suspend (Exception) -> Unit = { _messages.send(it.userMessage()) },
+        block: suspend () -> Unit,
+    ) {
+        if (work.value != null) return
+        work.value = kind
         viewModelScope.launch {
-            _loadingAll.value = true
-            _allProgress.value = 0
             try {
-                Repo.loadAll(itemId) { added -> _allProgress.value += added }
+                block()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                _message.tryEmit("Stopped: ${e.message ?: "error"}")
+                onError(e)
             } finally {
-                _loadingAll.value = false
+                work.value = null
             }
         }
-    }
-
-    fun delete() {
-        viewModelScope.launch {
-            Repo.delete(itemId)
-        }
-    }
-
-    companion object {
-        fun factory(itemId: String): ViewModelProvider.Factory =
-            viewModelFactory {
-                initializer { DetailViewModel(this[ViewModelProvider.AndroidViewModelFactory.APPLICATION_KEY]!!, itemId) }
-            }
     }
 }
